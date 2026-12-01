@@ -13,7 +13,7 @@ _HEX = "0123456789abcdefABCDEF"
 
 
 def _valid_event_id(value) -> bool:
-    return isinstance(value, str) and 8 <= len(value) <= 64 and all(ch in _HEX for ch in value)
+    return isinstance(value, str) and 1 <= len(value) <= 64 and all(ch in _HEX for ch in value)
 
 
 def canonical_event(event):
@@ -49,6 +49,7 @@ def canonical_event(event):
         if extra is not None and not isinstance(extra, str):
             return None
         normalized.append({"arn": arn, "type": extra or ""})
+    normalized.sort(key=lambda item: item["arn"])
     payload = {
         "eventID": event_id,
         "eventName": name,
@@ -57,12 +58,19 @@ def canonical_event(event):
         "userIdentity": {"arn": identity["arn"]},
         "resources": normalized,
     }
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(
+        payload,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        sort_keys=True,
+    )
 
 
 def event_fingerprint(event):
     """Return the SHA-256 fingerprint of the canonical event."""
-    canonical = json.dumps(event, ensure_ascii=False)
+    canonical = canonical_event(event)
+    if canonical is None:
+        return None
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -71,20 +79,28 @@ def _link(prev, sequence, fingerprint):
 
 
 def build_chain(events):
-    """Build a hash-linked chain of audit records in arrival order."""
+    """Build a hash-linked chain of audit records in arrival order.
+
+    The whole batch is validated before any record is produced: an invalid
+    event or a duplicate eventID fails the entire build.
+    """
     if not isinstance(events, list):
         return None
+    prepared = []
     seen = set()
-    records = []
-    sequence = -1
-    prev = ""
     for event in events:
         fingerprint = event_fingerprint(event)
         if fingerprint is None:
             return None
         event_id = event.get("eventID") if isinstance(event, dict) else None
-        if not _valid_event_id(event_id):
+        if not _valid_event_id(event_id) or event_id in seen:
             return None
+        seen.add(event_id)
+        prepared.append((event_id, fingerprint))
+    records = []
+    sequence = 0
+    prev = ""
+    for event_id, fingerprint in prepared:
         sequence += 1
         digest = _link(prev, sequence, fingerprint)
         records.append(
@@ -101,8 +117,8 @@ def build_chain(events):
 
 
 def verify_chain(records):
-    """Recompute the chain and reject any broken link or sequence."""
-    if not isinstance(records, list):
+    """Recompute the chain and reject any broken link, tamper or empty chain."""
+    if not isinstance(records, list) or not records:
         return False
     prev = ""
     expected_sequence = 1
@@ -111,30 +127,53 @@ def verify_chain(records):
             return False
         if record.get("sequence") != expected_sequence:
             return False
+        if not isinstance(record.get("prev"), str) or record["prev"] != prev:
+            return False
         fingerprint = record.get("fingerprint")
-        if not isinstance(fingerprint, str) or len(fingerprint) != 64:
+        if (
+            not isinstance(fingerprint, str)
+            or len(fingerprint) != 64
+            or any(ch not in _HEX for ch in fingerprint)
+        ):
+            return False
+        digest = record.get("digest")
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(ch not in _HEX for ch in digest)
+        ):
             return False
         expected = _link(prev, record["sequence"], fingerprint)
-        if not hmac.compare_digest(str(record.get("digest", "")), expected):
+        if not hmac.compare_digest(digest, expected):
             return False
-        prev = record["digest"]
+        prev = digest
         expected_sequence += 1
     return True
 
 
 def append_event(records, event):
-    """Append one event atomically, rejecting duplicate event IDs."""
+    """Append one event atomically, rejecting duplicate or invalid events.
+
+    All validation happens before the input list is touched, so a failure
+    leaves the existing chain unchanged.
+    """
     if not isinstance(records, list):
         return None
     fingerprint = event_fingerprint(event)
     if fingerprint is None:
         return None
     event_id = event.get("eventID")
-    working = records
-    sequence = (working[-1]["sequence"] + 1) if working else 1
-    prev = working[-1]["digest"] if working else ""
+    if not _valid_event_id(event_id):
+        return None
+    for item in records:
+        if not isinstance(item, dict) or not isinstance(item.get("digest"), str):
+            return None
+        if item.get("eventID") == event_id:
+            return None
+    sequence = (records[-1]["sequence"] + 1) if records else 1
+    prev = records[-1]["digest"] if records else ""
     digest = _link(prev, sequence, fingerprint)
-    working.append(
+    records.append(
         {
             "sequence": sequence,
             "eventID": event_id,
@@ -143,19 +182,20 @@ def append_event(records, event):
             "fingerprint": fingerprint,
         }
     )
-    if any(item.get("eventID") == event_id for item in working[:-1]):
-        return None
-    return working
+    return records
 
 
 def seal_summary(records):
     """Summarize a chain by count, first digest, last digest and seal."""
-    if not isinstance(records, list):
+    if not isinstance(records, list) or not records:
+        return None
+    if any(not isinstance(record, dict) or not isinstance(record.get("digest"), str)
+           for record in records):
         return None
     count = len(records)
-    first = records[0]["digest"] if count else None
-    last = records[-1]["prev"] if count else None
-    seal = hashlib.sha256(f"{count}|{first}|{last}".encode("utf-8")).hexdigest() if count else None
+    first = records[0]["digest"]
+    last = records[-1]["digest"]
+    seal = hashlib.sha256(f"{count}|{first}|{last}".encode("utf-8")).hexdigest()
     return {"count": count, "first": first, "last": last, "seal": seal}
 
 
