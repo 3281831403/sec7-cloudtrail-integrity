@@ -13,7 +13,11 @@ _HEX = "0123456789abcdefABCDEF"
 
 
 def _valid_event_id(value) -> bool:
-    return isinstance(value, str) and 8 <= len(value) <= 64 and all(ch in _HEX for ch in value)
+    return isinstance(value, str) and 1 <= len(value) <= 64 and all(ch in _HEX for ch in value)
+
+
+def _is_hex_digest(value) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX for ch in value)
 
 
 def canonical_event(event):
@@ -49,6 +53,7 @@ def canonical_event(event):
         if extra is not None and not isinstance(extra, str):
             return None
         normalized.append({"arn": arn, "type": extra or ""})
+    normalized.sort(key=lambda resource: resource["arn"])
     payload = {
         "eventID": event_id,
         "eventName": name,
@@ -57,12 +62,14 @@ def canonical_event(event):
         "userIdentity": {"arn": identity["arn"]},
         "resources": normalized,
     }
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def event_fingerprint(event):
     """Return the SHA-256 fingerprint of the canonical event."""
-    canonical = json.dumps(event, ensure_ascii=False)
+    canonical = canonical_event(event)
+    if canonical is None:
+        return None
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -76,15 +83,16 @@ def build_chain(events):
         return None
     seen = set()
     records = []
-    sequence = -1
+    sequence = 0
     prev = ""
     for event in events:
         fingerprint = event_fingerprint(event)
         if fingerprint is None:
             return None
         event_id = event.get("eventID") if isinstance(event, dict) else None
-        if not _valid_event_id(event_id):
+        if not _valid_event_id(event_id) or event_id in seen:
             return None
+        seen.add(event_id)
         sequence += 1
         digest = _link(prev, sequence, fingerprint)
         records.append(
@@ -101,40 +109,48 @@ def build_chain(events):
 
 
 def verify_chain(records):
-    """Recompute the chain and reject any broken link or sequence."""
-    if not isinstance(records, list):
+    """Recompute the chain and reject any broken link, tampering or empty chain."""
+    if not isinstance(records, list) or not records:
         return False
     prev = ""
     expected_sequence = 1
     for record in records:
         if not isinstance(record, dict):
             return False
-        if record.get("sequence") != expected_sequence:
+        sequence = record.get("sequence")
+        if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence != expected_sequence:
+            return False
+        record_prev = record.get("prev")
+        if not isinstance(record_prev, str) or record_prev != prev:
             return False
         fingerprint = record.get("fingerprint")
-        if not isinstance(fingerprint, str) or len(fingerprint) != 64:
+        if not _is_hex_digest(fingerprint):
             return False
-        expected = _link(prev, record["sequence"], fingerprint)
-        if not hmac.compare_digest(str(record.get("digest", "")), expected):
+        expected = _link(prev, sequence, fingerprint)
+        digest = record.get("digest")
+        if not _is_hex_digest(digest) or not hmac.compare_digest(digest, expected):
             return False
-        prev = record["digest"]
+        prev = digest
         expected_sequence += 1
     return True
 
 
 def append_event(records, event):
-    """Append one event atomically, rejecting duplicate event IDs."""
+    """Append one event atomically, rejecting duplicate or invalid events."""
     if not isinstance(records, list):
         return None
     fingerprint = event_fingerprint(event)
     if fingerprint is None:
         return None
-    event_id = event.get("eventID")
-    working = records
-    sequence = (working[-1]["sequence"] + 1) if working else 1
-    prev = working[-1]["digest"] if working else ""
+    event_id = event.get("eventID") if isinstance(event, dict) else None
+    if not _valid_event_id(event_id):
+        return None
+    if any(item.get("eventID") == event_id for item in records):
+        return None
+    sequence = (records[-1]["sequence"] + 1) if records else 1
+    prev = records[-1]["digest"] if records else ""
     digest = _link(prev, sequence, fingerprint)
-    working.append(
+    records.append(
         {
             "sequence": sequence,
             "eventID": event_id,
@@ -143,19 +159,19 @@ def append_event(records, event):
             "fingerprint": fingerprint,
         }
     )
-    if any(item.get("eventID") == event_id for item in working[:-1]):
-        return None
-    return working
+    return records
 
 
 def seal_summary(records):
-    """Summarize a chain by count, first digest, last digest and seal."""
-    if not isinstance(records, list):
+    """Summarize a non-empty chain by count, first digest, last digest and seal."""
+    if not isinstance(records, list) or not records:
+        return None
+    if not all(isinstance(record, dict) and _is_hex_digest(record.get("digest")) for record in records):
         return None
     count = len(records)
-    first = records[0]["digest"] if count else None
-    last = records[-1]["prev"] if count else None
-    seal = hashlib.sha256(f"{count}|{first}|{last}".encode("utf-8")).hexdigest() if count else None
+    first = records[0]["digest"]
+    last = records[-1]["digest"]
+    seal = hashlib.sha256(f"{count}|{first}|{last}".encode("utf-8")).hexdigest()
     return {"count": count, "first": first, "last": last, "seal": seal}
 
 
